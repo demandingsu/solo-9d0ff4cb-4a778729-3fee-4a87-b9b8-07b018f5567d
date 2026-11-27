@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
+from typing import Any
 
 from flask import (
     Flask,
@@ -22,6 +24,16 @@ from flask import (
 )
 
 from continuity import Model, Prop, Shot, Take, analyze
+from merge import (
+    LABEL_KEY,
+    MISSING,
+    describe_item,
+    describe_value,
+    merge_snapshots,
+    prop_item_to_fields,
+    prop_key,
+    snapshot_from_take,
+)
 
 DATABASE_PATH = os.environ.get("DATABASE_PATH", os.path.join("instance", "film.db"))
 MAX_PROPS = 3
@@ -204,6 +216,347 @@ def create_app(test_config: dict | None = None) -> Flask:
                 (take_id, prop_id, entry, exit_state),
             )
 
+    # ------------------------------------------------------------------
+    # Optimistic three-way merge for take edits
+    # ------------------------------------------------------------------
+
+    JSON_BASELINE_FIELDS = (
+        "baseline",
+        "baseline_json",
+        "base_snapshot",
+        "base_state",
+        "snapshot",
+        "base",
+        "original",
+        "initial",
+        "initial_state",
+        "before",
+        "old",
+    )
+    BASE_MARKERS = (
+        "baseline",
+        "original",
+        "initial",
+        "before",
+        "orig",
+        "base",
+        "old",
+    )
+    TRUE_TOKENS = {"on", "true", "1", "yes", "checked", "y", "t"}
+    FALSE_TOKENS = {"off", "false", "0", "no", "", "unchecked", "n", "f"}
+
+    def truthy(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return False
+        return str(value).strip().lower() in TRUE_TOKENS
+
+    def baseline_view_object(take: Take, props: list[Prop]) -> dict:
+        """JSON-able snapshot embedded in the edit form as its open-time base."""
+        snapshot = snapshot_from_take(take, props)
+        props_out: dict[str, dict] = {}
+        for prop in props:
+            item = snapshot[prop_key(prop.id)]
+            if item[0] == "present":
+                props_out[str(prop.id)] = {
+                    "present": True,
+                    "entry": item[1],
+                    "exit": item[2],
+                }
+            else:
+                # An untouched browser form submits the first option of both
+                # selects even while the checkbox is clear; record the same
+                # values so a no-op submit compares equal field by field.
+                first = prop.states[0] if prop.states else ""
+                props_out[str(prop.id)] = {
+                    "present": False,
+                    "entry": first,
+                    "exit": first,
+                }
+        return {"label": take.label, "props": props_out}
+
+    def flatten_json_body(body: Any) -> dict:
+        """Accept nested JSON edit payloads and expose flat form-style keys."""
+        flat: dict[str, Any] = {}
+        if not isinstance(body, dict):
+            return flat
+        for key, value in body.items():
+            if key in {"props", "presence", "presence_by_prop"} and isinstance(value, dict):
+                for raw_pid, raw_value in value.items():
+                    pid = str(raw_pid).removeprefix("prop_")
+                    prefix = f"prop_{pid}"
+                    if isinstance(raw_value, dict):
+                        has_present_key = any(
+                            k in raw_value
+                            for k in ("present", "on", "checked")
+                        )
+                        present = raw_value.get(
+                            "present",
+                            raw_value.get("on", raw_value.get("checked", None)),
+                        )
+                        entry = raw_value.get(
+                            "entry",
+                            raw_value.get("entry_state", raw_value.get("in")),
+                        )
+                        exit_state = raw_value.get(
+                            "exit",
+                            raw_value.get("exit_state", raw_value.get("out")),
+                        )
+                        if present is not None:
+                            flat[f"{prefix}_present"] = present
+                        elif not has_present_key and (entry or exit_state):
+                            # {"entry": ..., "exit": ...} implies on screen.
+                            flat[f"{prefix}_present"] = True
+                        if entry is not None:
+                            flat[f"{prefix}_entry"] = entry
+                        if exit_state is not None:
+                            flat[f"{prefix}_exit"] = exit_state
+                    elif isinstance(raw_value, (list, tuple)):
+                        if len(raw_value) == 2 and all(
+                            isinstance(v, str) for v in raw_value
+                        ):
+                            flat[f"{prefix}_present"] = True
+                            flat[f"{prefix}_entry"] = raw_value[0]
+                            flat[f"{prefix}_exit"] = raw_value[1]
+                        elif raw_value and raw_value[0] in ("present", "absent"):
+                            if raw_value[0] == "present":
+                                flat[f"{prefix}_present"] = True
+                                flat[f"{prefix}_entry"] = raw_value[1]
+                                flat[f"{prefix}_exit"] = raw_value[2]
+                            else:
+                                flat[f"{prefix}_present"] = False
+                        else:
+                            flat[f"{prefix}_present"] = raw_value
+                    else:
+                        flat[f"{prefix}_present"] = raw_value
+            else:
+                flat[key] = value
+        return flat
+
+    def _normalize_prop_value(raw: Any) -> tuple | None:
+        """Normalize one prop's baseline value to a canonical item tuple."""
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            if not raw:
+                return None
+            if raw[0] == "present":
+                return ("present", raw[1] if len(raw) > 1 else None,
+                        raw[2] if len(raw) > 2 else None)
+            if raw[0] == "absent":
+                return ("absent",)
+            if len(raw) == 2 and all(isinstance(v, str) for v in raw):
+                return ("present", raw[0], raw[1])
+            return ("absent",) if not truthy(raw[0]) else None
+        if isinstance(raw, dict):
+            present = raw.get(
+                "present", raw.get("on", raw.get("checked", raw.get("p", True)))
+            )
+            if not truthy(present):
+                return ("absent",)
+            entry = raw.get(
+                "entry",
+                raw.get("entry_state", raw.get("e", raw.get("in"))),
+            )
+            exit_state = raw.get(
+                "exit",
+                raw.get("exit_state", raw.get("x", raw.get("out"))),
+            )
+            return ("present", entry, exit_state)
+        if isinstance(raw, bool):
+            return ("present", None, None) if raw else ("absent",)
+        if isinstance(raw, str):
+            if raw.strip().lower() in FALSE_TOKENS or raw == "absent":
+                return ("absent",)
+            if raw.strip().lower() in TRUE_TOKENS or raw == "present":
+                return ("present", None, None)
+        return None
+
+    def normalize_baseline_object(obj: Any, props: list[Prop]) -> dict | None:
+        """Normalize a parsed JSON baseline object to canonical item keys."""
+        if not isinstance(obj, dict):
+            return None
+        snap: dict = {}
+        label = obj.get("label", obj.get("take_label", obj.get("name")))
+        if isinstance(label, str):
+            snap[LABEL_KEY] = label
+        props_map = None
+        for container in ("props", "presence", "presence_by_prop", "items", "take_props"):
+            candidate = obj.get(container)
+            if isinstance(candidate, dict):
+                props_map = candidate
+                break
+        if props_map is not None:
+            for raw_pid, raw_value in props_map.items():
+                pid_text = str(raw_pid).removeprefix("prop_")
+                if not pid_text.isdigit():
+                    continue
+                item = _normalize_prop_value(raw_value)
+                if item is not None:
+                    snap[prop_key(int(pid_text))] = item
+        # Flat {"prop_1_entry": ..., "prop_1_present": ...} baseline objects.
+        for prop in props:
+            pid = prop.id
+            present = obj.get(f"prop_{pid}_present")
+            entry = obj.get(f"prop_{pid}_entry")
+            exit_state = obj.get(f"prop_{pid}_exit")
+            if present is None and entry is None and exit_state is None:
+                continue
+            if truthy(present) or (present is None and entry and exit_state):
+                snap[prop_key(pid)] = ("present", entry, exit_state)
+            else:
+                snap[prop_key(pid)] = ("absent",)
+        return snap or None
+
+    def parse_structured_baseline(params, props: list[Prop]) -> dict | None:
+        """Recognize ``base_label`` / ``base_prop_1_entry`` style fields."""
+        keys = list(params.keys()) if hasattr(params, "keys") else []
+        snap: dict = {}
+
+        for key in keys:
+            lowered = key.lower()
+            if "label" in lowered and any(m in lowered for m in BASE_MARKERS):
+                snap[LABEL_KEY] = params.get(key) or ""
+                break
+
+        for prop in props:
+            pid = prop.id
+            present_raw = entry_raw = exit_raw = None
+            touched = False
+            id_patterns = (
+                re.compile(rf"prop[_\-]?{pid}(?:[_\-\.\]\[]|$)", re.IGNORECASE),
+                re.compile(rf"(?:^|[_\-\.\[\]]){pid}(?:[_\-\.\]\[]|$)"),
+            )
+            for key in keys:
+                lowered = key.lower()
+                if not any(m in lowered for m in BASE_MARKERS):
+                    continue
+                if not any(p.search(lowered) for p in id_patterns):
+                    continue
+                touched = True
+                if "entry" in lowered or re.search(r"[_\-\.\[\]]in$", lowered):
+                    entry_raw = params.get(key)
+                elif "exit" in lowered or "leave" in lowered or "out" in lowered \
+                        or re.search(r"[_\-\.\[\]]x$", lowered):
+                    exit_raw = params.get(key)
+                elif "present" in lowered or "checked" in lowered \
+                        or "visible" in lowered or re.search(r"[_\-\.\[\]]p$", lowered):
+                    present_raw = params.get(key)
+            if not touched:
+                continue
+            if present_raw is None and (entry_raw or exit_raw):
+                present_raw = True
+            if truthy(present_raw):
+                snap[prop_key(pid)] = ("present", entry_raw, exit_raw)
+            else:
+                snap[prop_key(pid)] = ("absent",)
+        return snap or None
+
+    def extract_baseline(params, props: list[Prop], json_body: Any = None) -> dict | None:
+        """Find and normalize the page-open snapshot; None means legacy write."""
+        # A nested JSON payload may carry its baseline as an object directly.
+        if isinstance(json_body, dict):
+            for name in JSON_BASELINE_FIELDS:
+                candidate = json_body.get(name)
+                if isinstance(candidate, dict):
+                    normalized = normalize_baseline_object(candidate, props)
+                    if normalized:
+                        return normalized
+            if any(k in json_body for k in ("label", "props", "presence")) and \
+                    "baseline" not in json_body and "base" not in json_body:
+                # A bare snapshot body is its own baseline only when the
+                # caller also sends changed values separately; do not guess.
+                pass
+        for name in JSON_BASELINE_FIELDS:
+            raw = params.get(name)
+            if raw is None or not isinstance(raw, str):
+                continue
+            try:
+                obj = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            normalized = normalize_baseline_object(obj, props)
+            if normalized:
+                return normalized
+        return parse_structured_baseline(params, props)
+
+    def prop_snapshots_from_params(
+        params, props: list[Prop], *, include_unrepresented: bool
+    ) -> dict:
+        """Read submitted prop items.
+
+        With ``include_unrepresented`` every prop gets an item (unchecked ->
+        absent), matching the legacy full-form overwrite.  Otherwise props
+        whose fields are entirely missing from the payload are omitted so the
+        merge can preserve them.
+        """
+        snap: dict = {}
+        for prop in props:
+            pid = prop.id
+            prefix = f"prop_{pid}"
+            present_raw = params.get(f"{prefix}_present")
+            entry = params.get(f"{prefix}_entry")
+            exit_state = params.get(f"{prefix}_exit")
+            represented = any(
+                field in params
+                for field in (
+                    f"{prefix}_present",
+                    f"{prefix}_entry",
+                    f"{prefix}_exit",
+                    prefix,
+                )
+            )
+            if not represented and not include_unrepresented:
+                continue
+            if truthy(present_raw):
+                snap[prop_key(pid)] = ("present", entry or None, exit_state or None)
+            else:
+                snap[prop_key(pid)] = ("absent",)
+        return snap
+
+    def complete_partial_items(snapshot: dict, current: dict, props: list[Prop]) -> dict:
+        """Fill state fields omitted by minimal/structured baseline clients."""
+        result = dict(snapshot)
+        for prop in props:
+            key = prop_key(prop.id)
+            item = result.get(key, MISSING)
+            if item is MISSING or item is None:
+                continue
+            if item[0] == "present":
+                entry = item[1]
+                exit_state = item[2]
+                current_item = current.get(key)
+                fallback_entry = prop.states[0] if prop.states else None
+                fallback_exit = prop.states[-1] if prop.states else fallback_entry
+                if current_item and current_item[0] == "present":
+                    fallback_entry = current_item[1] or fallback_entry
+                    fallback_exit = current_item[2] or fallback_exit
+                if not entry:
+                    entry = fallback_entry
+                if not exit_state:
+                    exit_state = fallback_exit
+                result[key] = ("present", entry, exit_state)
+        return result
+
+    def validate_merged_pairs(
+        merged: dict, props: list[Prop]
+    ) -> list[tuple[int, str, str]]:
+        props_by_id = {prop.id: prop for prop in props}
+        pairs: list[tuple[int, str, str]] = []
+        for key, value in merged.items():
+            if not (isinstance(key, tuple) and key and key[0] == "prop"):
+                continue
+            present, entry, exit_state = prop_item_to_fields(value)
+            if not present:
+                continue
+            prop = props_by_id[key[1]]
+            if entry not in prop.states or exit_state not in prop.states:
+                raise ValueError(f"「{prop.name}」的入镜/离镜状态无效。")
+            pairs.append((prop.id, entry, exit_state))
+        pairs.sort(key=lambda pair: pair[0])
+        return pairs
+
     def build_view(model: Model, report: dict) -> dict:
         report_by_id = {shot["shot_id"]: shot for shot in report["shots"]}
         shots_view = []
@@ -222,6 +575,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                     if prop.id in take.presence
                 ]
                 take_status = status["take_status"][take.id]
+                baseline_object = baseline_view_object(take, model.props)
                 takes_view.append(
                     {
                         "id": take.id,
@@ -229,6 +583,10 @@ def create_app(test_config: dict | None = None) -> Flask:
                         "locked": take.locked,
                         "pairs": pairs,
                         "presence_by_prop": dict(take.presence),
+                        "baseline": baseline_object,
+                        "baseline_json": json.dumps(
+                            baseline_object, ensure_ascii=False
+                        ),
                         "viable": take_status["viable"],
                         "selected": take_status["selected"],
                     }
@@ -385,27 +743,211 @@ def create_app(test_config: dict | None = None) -> Flask:
             flash(f"已为「{shot.title}」添加素材「{label}」。", "ok")
         return redirect(url_for("index"))
 
-    @app.post("/takes/<int:take_id>/edit")
-    def edit_take(take_id: int):
-        conn = get_db()
-        model = load_model(conn)
-        props = model.props
+    def wants_json_response() -> bool:
+        accept = request.headers.get("Accept", "")
+        return (
+            request.is_json
+            or request.args.get("format") == "json"
+            or "application/json" in accept
+        )
+
+    def snapshot_client_object(snapshot: dict, props: list[Prop]) -> dict:
+        props_out: dict[str, dict] = {}
+        for prop in props:
+            item = snapshot.get(prop_key(prop.id), ("absent",))
+            if item and item[0] == "present":
+                props_out[str(prop.id)] = {
+                    "present": True,
+                    "entry": item[1],
+                    "exit": item[2],
+                }
+            else:
+                props_out[str(prop.id)] = {"present": False}
+        return {"label": snapshot.get(LABEL_KEY), "props": props_out}
+
+    @app.get("/api/takes/<int:take_id>/snapshot")
+    @app.get("/api/takes/<int:take_id>/baseline")
+    def api_take_snapshot(take_id: int):
+        """Page-open snapshot; also returned as an embeddable JSON string."""
+        model = load_model(get_db())
         take = next(
             (t for shot in model.shots for t in shot.takes if t.id == take_id), None
         )
         if take is None:
-            flash("条次不存在。", "error")
-            return redirect(url_for("index"))
-        label = (request.form.get("label") or "").strip() or take.label
-        try:
-            pairs = form_presence(props, request.form)
-            with transaction() as tx:
-                tx.execute("UPDATE takes SET label = ? WHERE id = ?", (label, take_id))
-                write_presence(tx, take_id, pairs)
-        except ValueError as exc:
-            flash(str(exc), "error")
+            return jsonify({"ok": False, "error": "条次不存在。"}), 404
+        obj = baseline_view_object(take, model.props)
+        return jsonify(
+            {
+                "ok": True,
+                "take_id": take_id,
+                **obj,
+                "baseline": json.dumps(obj, ensure_ascii=False),
+            }
+        )
+
+    @app.post("/takes/<int:take_id>/edit")
+    def edit_take(take_id: int):
+        wants_json = wants_json_response()
+        json_body = request.get_json(silent=True) if request.is_json else None
+        if isinstance(json_body, dict):
+            params = flatten_json_body(json_body)
         else:
-            flash(f"已更新素材「{label}」。", "ok")
+            params = request.form
+
+        outcome: dict[str, Any] = {"kind": "error"}
+        try:
+            # BEGIN IMMEDIATE serializes concurrent saves. Every read used by
+            # the merge happens inside the transaction, so a second simultaneous
+            # submit sees the first submitter's committed values.
+            with transaction() as tx:
+                model = load_model(tx)
+                props = model.props
+                props_by_id = {prop.id: prop for prop in props}
+                take = next(
+                    (t for shot in model.shots for t in shot.takes if t.id == take_id),
+                    None,
+                )
+                if take is None:
+                    outcome = {"kind": "not_found"}
+                else:
+                    current = snapshot_from_take(take, props)
+                    base = extract_baseline(params, props, json_body)
+
+                    raw_label = str(params.get("label") or "").strip()
+                    if raw_label:
+                        our_label = raw_label
+                    elif base is not None and LABEL_KEY in base:
+                        our_label = base[LABEL_KEY]
+                    else:
+                        # Blank label keeps the currently saved name.
+                        our_label = current[LABEL_KEY]
+
+                    ours: dict[Any, Any] = {LABEL_KEY: our_label}
+                    ours.update(
+                        prop_snapshots_from_params(
+                            params,
+                            props,
+                            include_unrepresented=base is None,
+                        )
+                    )
+
+                    if base is None:
+                        # No page-open snapshot supplied (old client / plain
+                        # API call): preserve the historical full-overwrite.
+                        merged = ours
+                        conflicts: list[dict] = []
+                    else:
+                        base = complete_partial_items(base, current, props)
+                        ours = complete_partial_items(ours, current, props)
+                        merged, conflicts = merge_snapshots(base, ours, current)
+
+                    if conflicts:
+                        outcome = {
+                            "kind": "conflict",
+                            "conflicts": conflicts,
+                            "base": base,
+                            "ours": ours,
+                            "current": current,
+                            "props_by_id": props_by_id,
+                        }
+                    else:
+                        pairs = validate_merged_pairs(merged, props)
+                        label_to_save = merged.get(LABEL_KEY) or current[LABEL_KEY]
+                        tx.execute(
+                            "UPDATE takes SET label = ? WHERE id = ?",
+                            (label_to_save, take_id),
+                        )
+                        write_presence(tx, take_id, pairs)
+                        report = analyze(load_model(tx))
+                        outcome = {
+                            "kind": "saved",
+                            "label": label_to_save,
+                            "merged": merged,
+                            "props": props,
+                            "report": report,
+                        }
+        except ValueError as exc:
+            if wants_json:
+                return jsonify({"ok": False, "error": str(exc)}), 400
+            flash(str(exc), "error")
+            return redirect(url_for("index"))
+        except sqlite3.OperationalError as exc:
+            # busy_timeout elapsed under heavy write contention.
+            if "locked" in str(exc).lower():
+                message = "当前保存的人较多，数据库暂时繁忙，请重试。"
+                if wants_json:
+                    return jsonify({"ok": False, "error": message, "retryable": True}), 503
+                flash(message, "error")
+                return redirect(url_for("index"))
+            raise
+
+        if outcome["kind"] == "not_found":
+            message = "条次不存在，可能已被删除。"
+            if wants_json:
+                return jsonify({"ok": False, "error": message}), 404
+            flash(message, "error")
+            return redirect(url_for("index"))
+
+        if outcome["kind"] == "conflict":
+            props_by_id = outcome["props_by_id"]
+            lines = [
+                "保存冲突：整次提交已退回，本次没有写入任何改动。",
+                "以下项目本页与人都做了修改且内容不一致：",
+            ]
+            conflicts_json = []
+            for index, conflict in enumerate(outcome["conflicts"], start=1):
+                key = conflict["key"]
+                name = describe_item(key, props_by_id)
+                base_text = describe_value(key, conflict["base"], props_by_id)
+                ours_text = describe_value(key, conflict["ours"], props_by_id)
+                current_text = describe_value(key, conflict["current"], props_by_id)
+                lines.append(
+                    f"{index}. {name}——打开时{base_text}；本页提交{ours_text}；"
+                    f"别人刚保存为{current_text}。"
+                )
+                conflicts_json.append(
+                    {
+                        "item": name,
+                        "key": list(key) if isinstance(key, tuple) else key,
+                        "base": base_text,
+                        "submitted": ours_text,
+                        "current": current_text,
+                    }
+                )
+            lines.append("请刷新页面取得最新场记后，再改冲突的项目。")
+            message = "\n".join(lines)
+            if wants_json:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "conflict": True,
+                            "error": message,
+                            "conflicts": conflicts_json,
+                            "current": snapshot_client_object(
+                                outcome["current"], list(props_by_id.values())
+                            ),
+                        }
+                    ),
+                    409,
+                )
+            flash(message, "error")
+            return redirect(url_for("index"))
+
+        label = outcome["label"]
+        if wants_json:
+            return jsonify(
+                {
+                    "ok": True,
+                    "take_id": take_id,
+                    "label": label,
+                    "snapshot": snapshot_client_object(
+                        outcome["merged"], outcome["props"]
+                    ),
+                    "analysis": outcome["report"],
+                }
+            )
+        flash(f"已按合并后的场记更新素材「{label}」，全片选片与可用条次已重算。", "ok")
         return redirect(url_for("index"))
 
     @app.post("/takes/<int:take_id>/delete")

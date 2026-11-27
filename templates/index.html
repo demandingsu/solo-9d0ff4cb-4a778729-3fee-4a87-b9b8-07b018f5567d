@@ -41,8 +41,25 @@
 {% macro take_editor(take, props, form_action) %}
   <details class="editor">
     <summary>编辑素材</summary>
-    <form method="post" action="{{ form_action }}">
+    <form method="post" action="{{ form_action }}" data-take-edit="{{ take.id }}">
+      {# Page-open snapshot: the server three-way merges against this so a
+         stale tab only writes the items its user actually changed. #}
+      <input type="hidden" name="baseline" value='{{ take.baseline_json }}'>
+      <input type="hidden" name="base_label" value="{{ take.label }}">
+      {% for prop in props %}
+        {% set base_pair = take.presence_by_prop.get(prop.id) %}
+        <input type="hidden" name="base_prop_{{ prop.id }}_present"
+               value="{{ 'on' if base_pair else 'off' }}">
+        <input type="hidden" name="base_prop_{{ prop.id }}_entry"
+               value="{{ base_pair[0] if base_pair else prop.states[0] }}">
+        <input type="hidden" name="base_prop_{{ prop.id }}_exit"
+               value="{{ base_pair[1] if base_pair else prop.states[0] }}">
+      {% endfor %}
       {{ prop_fields('edit_' ~ take.id, props, take) }}
+      <p class="small muted merge-hint">
+        表单已记录本页打开时的内容：保存时只提交你改动的项目，并与别人刚保存的修改合并；
+        若同一项目被改成不同值，会列出冲突并整次退回。
+      </p>
       <button class="primary" type="submit">保存素材</button>
     </form>
   </details>
@@ -64,7 +81,7 @@
 <main>
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for category, message in messages %}
-      <div class="flash {{ category }}">{{ message }}</div>
+      <div class="flash {{ category }}" role="alert">{{ message }}</div>
     {% endfor %}
   {% endwith %}
 

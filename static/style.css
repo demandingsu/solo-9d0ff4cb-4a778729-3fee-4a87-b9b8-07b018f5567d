@@ -67,9 +67,12 @@ main {
   padding: 11px 16px;
   font-size: 14px;
   border: 1px solid transparent;
+  white-space: pre-line;
+  line-height: 1.7;
 }
 .flash.ok { background: var(--accent-soft); border-color: #bcd8cb; color: #22453b; }
 .flash.error { background: var(--warn-soft); border-color: #ecc4a8; color: var(--warn); }
+.merge-hint { margin: 6px 0 10px; line-height: 1.6; }
 
 .result-banner {
   border-radius: var(--radius);
